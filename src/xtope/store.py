@@ -133,6 +133,13 @@ class ResultsStore:
         rows = self.conn.execute("SELECT id, stripped FROM antigens ORDER BY id").fetchall()
         return [(r["id"], r["stripped"]) for r in rows]
 
+    def get_stripped(self, antigen_id: str) -> str | None:
+        """Fetch one processed sequence without loading the entire antigen collection."""
+        row = self.conn.execute(
+            "SELECT stripped FROM antigens WHERE id = ?", (antigen_id,)
+        ).fetchone()
+        return row["stripped"] if row is not None else None
+
     def antigen_count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM antigens").fetchone()[0]
 
@@ -201,13 +208,15 @@ class ResultsStore:
         """
         Retrieve precomputed similar antigens for a given ID.
         Searches both directions (query->target and target->query), deduplicates.
-        Results sorted by E-value ascending (best first).
+        Results sorted by E-value ascending (best first). Lengths and contiguous
+        coordinates follow the requested orientation, even for reverse lookups.
         """
         rows = self.conn.execute(
             """SELECT
                 CASE WHEN query_id = ? THEN target_id ELSE query_id END AS partner_id,
-                raw_score, bit_score, evalue, query_length, target_length,
-                aligned_region_len,
+                query_id AS stored_query_id, raw_score, bit_score, evalue,
+                query_length, target_length, aligned_region_len, consec_match_len,
+                consec_query_start, consec_query_end, consec_target_start, consec_target_end,
                 hydrophobicity_corr, charge_corr, pi_diff,
                 hydrophobicity_cross_corr, charge_cross_corr,
                 binary_hydro_cross_corr, pc_composite_score, detection_source
@@ -225,8 +234,16 @@ class ResultsStore:
             if pid not in seen or r["evalue"] < seen[pid]["evalue"]:
                 seen[pid] = dict(r)
 
-        results = sorted(seen.values(), key=lambda x: x["evalue"])
-        return results[:top_n]
+        results = sorted(seen.values(), key=lambda x: x["evalue"])[:top_n]
+        for hit in results:
+            if hit["stored_query_id"] != antigen_id:
+                for q, t in (
+                    ("query_length", "target_length"),
+                    ("consec_query_start", "consec_target_start"),
+                    ("consec_query_end", "consec_target_end"),
+                ):
+                    hit[q], hit[t] = hit[t], hit[q]
+        return results
 
     def similarity_count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM similarities").fetchone()[0]

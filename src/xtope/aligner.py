@@ -6,23 +6,17 @@ For bulk scoring, use the batched NumPy/CuPy approach in the pipeline.
 
 from dataclasses import dataclass
 
-from .sw_fallback import sw_score as _sw_fallback
 from .evalue import (
-    get_karlin_altschul_params,
     compute_bit_score,
     compute_evalue,
+    get_karlin_altschul_params,
 )
+from .sw_fallback import LocalAlignment, sw_align, sw_score
 
 GAP_OPEN   = 10
 GAP_EXTEND = 1
 
 DEFAULT_MATRIX = "blosum62"
-
-
-def _align_one(query: str, target: str, matrix_name: str = "blosum62") -> tuple:
-    """Returns (score, approx_end_pos)."""
-    score, end_j = _sw_fallback(query.upper(), target.upper(), GAP_OPEN, GAP_EXTEND)
-    return score, end_j
 
 
 @dataclass
@@ -37,6 +31,7 @@ class AlignmentResult:
     aligned_region_len: int
     query_seq:          str
     target_seq:         str
+    alignment:          LocalAlignment | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -74,8 +69,9 @@ def align_pair(
     Returns:
         AlignmentResult with raw score, bit-score, and E-value.
     """
-    score, aligned_len = _align_one(query_seq, target_seq, matrix_name)
     lambda_, K, H = get_karlin_altschul_params(GAP_OPEN, GAP_EXTEND, matrix_name)
+    alignment = sw_align(query_seq, target_seq, GAP_OPEN, GAP_EXTEND)
+    score = alignment.score
 
     bit = compute_bit_score(score, lambda_, K)
     evalue = compute_evalue(score, len(query_seq), db_size, lambda_, K, H)
@@ -84,8 +80,9 @@ def align_pair(
         query_id=query_id, target_id=target_id,
         raw_score=score, bit_score=bit, evalue=evalue,
         query_length=len(query_seq), target_length=len(target_seq),
-        aligned_region_len=aligned_len,
+        aligned_region_len=len(alignment.query_aligned),
         query_seq=query_seq, target_seq=target_seq,
+        alignment=alignment,
     )
 
 
@@ -97,7 +94,8 @@ def batch_align(
     max_evalue:      float = 0.01,
     min_aligned_len: int   = 8,
     db_size:         int   = 1_000_000,
-) -> list:
+    top_n:           int | None = None,
+) -> list[AlignmentResult]:
     """Align a query against multiple candidates, filtering by E-value.
 
     Args:
@@ -106,28 +104,31 @@ def batch_align(
         candidates: List of (target_id, target_seq) tuples.
         matrix_name: Substitution matrix name.
         max_evalue: Maximum E-value to keep a result (lower = stricter).
-        min_aligned_len: Minimum aligned region length in residues.
+        min_aligned_len: Minimum number of alignment columns, including gaps.
         db_size: Total database size in residues (for E-value computation).
+        top_n: Stop tracing hits after this many pass the length filter.
 
     Returns:
         List of AlignmentResult, sorted by E-value ascending (best first).
     """
     lambda_, K, H = get_karlin_altschul_params(GAP_OPEN, GAP_EXTEND, matrix_name)
 
-    results = []
+    ranked = []
+    query = query_seq.upper()
     for target_id, target_seq in candidates:
-        score, aligned_len = _align_one(query_seq, target_seq, matrix_name)
-
+        score, _ = sw_score(query, target_seq.upper(), GAP_OPEN, GAP_EXTEND)
         evalue = compute_evalue(score, len(query_seq), db_size, lambda_, K, H)
-        bit = compute_bit_score(score, lambda_, K)
+        if score > 0 and evalue <= max_evalue:
+            ranked.append((evalue, target_id, target_seq))
 
-        if evalue <= max_evalue and aligned_len >= min_aligned_len:
-            results.append(AlignmentResult(
-                query_id=query_id, target_id=target_id,
-                raw_score=score, bit_score=bit, evalue=evalue,
-                query_length=len(query_seq), target_length=len(target_seq),
-                aligned_region_len=aligned_len,
-                query_seq=query_seq, target_seq=target_seq,
-            ))
-    results.sort(key=lambda x: x.evalue)
+    # The target endpoint returned by sw_score includes any unaligned prefix.
+    # Trace candidates in rank order to apply the actual length cutoff before top_n.
+    results: list[AlignmentResult] = []
+    ranked.sort(key=lambda row: row[0])
+    for _, target_id, target_seq in ranked:
+        if top_n is not None and len(results) >= top_n:
+            break
+        hit = align_pair(query_seq, target_seq, query_id, target_id, matrix_name, db_size)
+        if hit.aligned_region_len >= min_aligned_len:
+            results.append(hit)
     return results

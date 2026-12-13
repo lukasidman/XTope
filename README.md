@@ -194,6 +194,33 @@ Control the number of results and E-value cutoff:
 python -m xtope query --db results.db --id AG_001 --top-n 50 --max-evalue 0.001
 ```
 
+Both query modes show the best local alignment for each ranked hit. The first
+row is always the requested sequence, including when a pair was stored in
+reverse order. Positions are **1-based and inclusive** on the processed sequences,
+after any tag removal. For example, a three-residue insertion looks like this
+
+```text
+  #1  AG_002    Query 3–22    Target 5–27    20/23 identical
+    Query   3  ACDEFGHIKL---MNPQRSTVWY  22
+               ||||||||||   ||||||||||
+    Target  5  ACDEFGHIKLAAAMNPQRSTVWY  27
+    Longest exact run (10 aa)    Query 3–12    Target 5–14
+      ACDEFGHIKL
+```
+
+- `|` marks an identical residue, `+` a positive BLOSUM62 substitution, `.` another
+  substitution and `-` a gap. **Columns** counts the aligned columns including gaps.
+  Gaps do not advance residue positions.
+- The longest exact run is searched across the whole pair and shown separately
+  when at least six residues match consecutively. It may fall outside the best
+  local alignment. When several runs tie, the report shows one of them.
+- An ID query reconstructs the alignment from the stored sequences and checks its
+  raw score. Missing sequences and inconsistent scores are flagged. The display
+  does not depend on the legacy `aligned_region_len` field or require a new screen.
+  Existing CSV position columns remain zero-based.
+
+Use `--summary-only` to skip the sequence blocks.
+
 ### 5. Export to CSV
 
 ```bash
@@ -252,11 +279,12 @@ python -m xtope help-scores
 |------|---------|-------------|
 | `--db` | *(required)* | Path to SQLite database |
 | `--id` | — | Antigen ID to look up precomputed results |
-| `--seq` | — | Raw sequence to run live alignment (mutually exclusive with `--id`) |
+| `--seq` | — | Ungapped sequence for live alignment. Whitespace is ignored. Mutually exclusive with `--id`. |
 | `--tag` | *(disabled)* | N-terminal tag to strip from `--seq` in live mode (opt-in) |
 | `--max-evalue` | `0.01` | Maximum E-value threshold |
-| `--min-aligned` | `8` | Minimum aligned region length |
+| `--min-aligned` | `8` | Minimum alignment columns including gaps for live `--seq` queries |
 | `--top-n` | `25` | Number of results to show |
+| `--summary-only` | off | Hide per-hit alignments and exact runs |
 
 ### `export` flags
 
@@ -381,6 +409,7 @@ xtope/
 │       ├── tag_stripper.py          # N-tag detection and removal (opt-in)
 │       ├── kmer_filter.py           # K-mer inverted index, Jaccard pre-filter
 │       ├── aligner.py               # Smith-Waterman alignment scoring
+│       ├── query_regions.py         # Query alignment verification and display
 │       ├── sw_fallback.py           # Pure-Python SW implementation
 │       ├── vectorized_sw.py         # Batched NumPy all-vs-all SW pipeline
 │       ├── evalue.py                # E-value & bit-score (Karlin-Altschul)
@@ -396,6 +425,7 @@ xtope/
     ├── test_db_loader.py
     ├── test_store.py
     ├── test_vectorized_sw.py
+    ├── test_query_regions.py
     └── test_pipeline.py
 ```
 

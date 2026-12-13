@@ -131,12 +131,21 @@ def _cmd_run_vectorized(args):
     store.close()
 
 
-def cmd_query(args):
-    from xtope.store       import ResultsStore
+def _query_sequence(value: str) -> str:
+    """Keep live query positions independent of pasted line breaks and spaces."""
+    sequence = "".join(value.split()).upper()
+    if not sequence.isascii() or not sequence.isalpha():
+        raise argparse.ArgumentTypeError("Use an ungapped sequence of amino acid letters.")
+    return sequence
+
+
+def cmd_query(args: argparse.Namespace) -> None:
+    """Display scores and matching regions for a stored ID or a supplied sequence."""
+    from xtope.aligner import batch_align
+    from xtope.evalue import evalue_significance, format_evalue
+    from xtope.query_regions import format_regions, live_regions, stored_regions
+    from xtope.store import ResultsStore
     from xtope.tag_stripper import strip_tag
-    from xtope.kmer_filter  import KmerIndex
-    from xtope.aligner      import batch_align
-    from xtope.evalue       import format_evalue, evalue_significance
 
     db_path = Path(args.db)
     if not db_path.exists():
@@ -153,12 +162,17 @@ def cmd_query(args):
         if not results:
             print("  No similar antigens found below E-value threshold.")
         else:
+            query = store.get_stripped(args.id)
+            regions = [
+                stored_regions(args.id, query, store.get_stripped(hit["partner_id"]), hit)
+                for hit in results
+            ]
             print(f"\n  {'Rank':<5} {'Partner ID':<25} {'E-value':<12} "
-                  f"{'Bit Score':<10} {'Significance':<16} {'Aligned':<9} "
+                  f"{'Bit Score':<10} {'Significance':<16} {'Columns':<9} "
                   f"{'PC Score':<10} {'Source'}")
             print(f"  {'-'*5} {'-'*25} {'-'*12} {'-'*10} {'-'*16} {'-'*9} "
                   f"{'-'*10} {'-'*14}")
-            for i, r in enumerate(results, 1):
+            for i, (r, region) in enumerate(zip(results, regions), 1):
                 ev = r['evalue']
                 sig = evalue_significance(ev)
                 pc  = r['pc_composite_score']
@@ -166,19 +180,27 @@ def cmd_query(args):
                 pc_str  = f"{pc:.3f}" if pc is not None else "  —   "
                 print(f"  {i:<5} {r['partner_id']:<25} {format_evalue(ev):<12} "
                       f"{r['bit_score']:<10.1f} {sig:<16} "
-                      f"{r['aligned_region_len']:<9} {pc_str:<10} {src}")
+                      f"{region.columns:<9} {pc_str:<10} {src}")
+
+            if not args.summary_only:
+                print(format_regions(regions))
 
             # Show physicochemical detail for top hit if scores are present
             top = results[0]
             if top.get('pc_composite_score') is not None:
                 print(f"\n  Physicochemical detail (top hit: {top['partner_id']}):")
-                print(f"    Hydrophobicity corr (aligned):  {top['hydrophobicity_corr']:.3f}")
-                print(f"    Charge corr (aligned):          {top['charge_corr']:.3f}")
-                print(f"    pI difference:                  {top['pi_diff']:.2f}")
-                print(f"    Hydrophobicity cross-corr:      {top['hydrophobicity_cross_corr']:.3f}")
-                print(f"    Charge cross-corr:              {top['charge_cross_corr']:.3f}")
-                print(f"    Binary H/P cross-corr:          {top['binary_hydro_cross_corr']:.3f}")
-                print(f"    PC composite score:             {top['pc_composite_score']:.3f}  (≥0.55 = physicochemical hit)")
+                for key, label in (
+                    ("hydrophobicity_corr", "Hydrophobicity corr"),
+                    ("charge_corr", "Charge corr"),
+                    ("pi_diff", "pI difference"),
+                    ("hydrophobicity_cross_corr", "Hydrophobicity cross-corr"),
+                    ("charge_cross_corr", "Charge cross-corr"),
+                    ("binary_hydro_cross_corr", "Binary H/P cross-corr"),
+                ):
+                    if top.get(key) is not None:
+                        print(f"    {label + ':':<32}{top[key]:.3f}")
+                print(f"    PC composite score:             {top['pc_composite_score']:.3f}"
+                      "  (≥0.55 = physicochemical hit)")
         store.close()
         return
 
@@ -190,9 +212,9 @@ def cmd_query(args):
             print(f"\nQuery sequence (N-tag stripped): {stripped}")
             print(f"N-tag found: {stripped_info['tag_found']}\n")
         else:
-            stripped = args.seq.strip().upper()
+            stripped = args.seq
             print(f"\nQuery sequence: {stripped}")
-            print(f"N-tag stripping: disabled (use --tag to enable)\n")
+            print("N-tag stripping: disabled (use --tag to enable)\n")
 
         # Load all stripped sequences from DB
         print("Loading database sequences...")
@@ -201,7 +223,6 @@ def cmd_query(args):
         print(f"Running live alignment against {len(all_seqs):,} sequences "
               f"({db_size:,} residues)...\n")
 
-        from xtope.aligner import batch_align
         results = batch_align(
             query_seq=stripped,
             query_id="<query>",
@@ -209,20 +230,22 @@ def cmd_query(args):
             max_evalue=args.max_evalue,
             min_aligned_len=args.min_aligned,
             db_size=db_size,
+            top_n=args.top_n,
         )
 
-        results = results[:args.top_n]
         if not results:
             print("  No similar antigens found below E-value threshold.")
         else:
             print(f"  {'Rank':<5} {'Target ID':<25} {'E-value':<12} "
-                  f"{'Bit Score':<11} {'Significance':<16} {'Aligned':<9} {'T Len'}")
+                  f"{'Bit Score':<11} {'Significance':<16} {'Columns':<9} {'T Len'}")
             print(f"  {'-'*5} {'-'*25} {'-'*12} {'-'*11} {'-'*16} {'-'*9} {'-'*6}")
             for i, r in enumerate(results, 1):
                 sig = evalue_significance(r.evalue)
                 print(f"  {i:<5} {r.target_id:<25} {format_evalue(r.evalue):<12} "
                       f"{r.bit_score:<11.1f} {sig:<16} "
                       f"{r.aligned_region_len:<9} {r.target_length}")
+            if not args.summary_only:
+                print(format_regions([live_regions(hit) for hit in results]))
 
         store.close()
         return
@@ -385,11 +408,15 @@ def main():
     p_q.add_argument("--db",          required=True, help="Path to SQLite database")
     p_q_excl = p_q.add_mutually_exclusive_group(required=True)
     p_q_excl.add_argument("--id",     help="Antigen ID to look up precomputed results")
-    p_q_excl.add_argument("--seq",    help="Raw sequence to run live alignment")
-    p_q.add_argument("--tag",         default=None, help="N-terminal tag sequence to strip from --seq (opt-in)")
-    p_q.add_argument("--max-evalue",  type=float, default=0.01, help="Max E-value threshold (default: 0.01)")
-    p_q.add_argument("--min-aligned", type=int,   default=8,    help="Min aligned region length (default: 8)")
-    p_q.add_argument("--top-n",       type=int,   default=25,   help="Number of results to show (default: 25)")
+    p_q_excl.add_argument("--seq", type=_query_sequence, help="Ungapped live query sequence")
+    p_q.add_argument("--tag", help="N-terminal tag sequence to strip from --seq (opt-in)")
+    p_q.add_argument("--max-evalue", type=float, default=0.01,
+                     help="Max E-value threshold (default: 0.01)")
+    p_q.add_argument("--min-aligned", type=int, default=8,
+                     help="Minimum alignment columns for --seq, including gaps (default: 8)")
+    p_q.add_argument("--top-n", type=int, default=25, help="Results to show (default: 25)")
+    p_q.add_argument("--summary-only", action="store_true",
+                     help="Hide the per-hit sequence alignments and exact runs")
     p_q.set_defaults(func=cmd_query)
 
     # ---- export ----
