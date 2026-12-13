@@ -45,6 +45,10 @@ def strip_tag_sw(sequence: str, tag: str) -> tuple[str, bool, float]:
     Returns:
         Tuple of (stripped_sequence, tag_found, sw_score).
     """
+    # A high-scoring partial tag can otherwise consume an entire short input.
+    if len(sequence) < len(tag):
+        return sequence, False, 0.0
+
     window = sequence[:SEARCH_WINDOW].upper()
     tag_upper = tag.upper()
 

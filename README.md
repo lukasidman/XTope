@@ -57,11 +57,8 @@ Requires **Python 3.10+** and **numpy**.
 # Editable install (recommended for development)
 pip install -e .
 
-# Or install core dependencies only
-pip install -r requirements.txt
-
-# Optional: Excel export support
-pip install -r requirements-optional.txt
+# Or install the package with its core dependencies
+pip install .
 
 # Optional: development tools (pytest, ruff, mypy)
 pip install -e ".[dev]"
@@ -132,8 +129,7 @@ python -m xtope run --input antigens.csv --db results.db
 ```
 
 This runs batched NumPy Smith-Waterman alignment with a reduced-alphabet diagonal pre-filter.
-The pre-filter requires contiguous local similarity before a pair reaches SW — this is biologically
-appropriate for epitope-level cross-reactivity (antibodies bind contiguous regions, not gapped matches).
+The vectorized backend also records contiguous matches within the real length of each sequence.
 
 **With N-tag stripping:**
 
@@ -168,9 +164,13 @@ python -m xtope run \
   --seq-col aa_sequence
 ```
 
-This will run for hours/days on large databases (100,000+ sequences) — that's expected and fine.
-**It is resumable**: if interrupted, re-run the same command and it picks up
-where it left off. Use `--no-resume` to start fresh.
+Large databases can take hours or days. To resume an interrupted run, repeat the same command
+with the same inputs and parameters.
+
+**Upgrading from an earlier vectorized run?** Older results can include matches that extend
+into array padding beyond the end of a shorter sequence. Rebuild from the original input
+using a new database filename. Existing rows survive `--no-resume`, so reusing the old file
+can retain invalid matches. Keep the original file until you have checked the new results.
 
 ### 4. Query results
 
@@ -242,7 +242,7 @@ python -m xtope help-scores
 | `--max-evalue` | `0.01` | Maximum E-value to record a pair |
 | `--min-aligned` | `8` | Minimum aligned region length in amino acids |
 | `--matrix` | `blosum62` | Substitution matrix (`blosum62`, `blosum45`, `blosum80`) |
-| `--no-resume` | off | Start fresh even if the database has partial results |
+| `--no-resume` | off | Reprocess queries without clearing existing results |
 | `--backend` | `vectorized` | `vectorized` (default, NumPy batched SW) or `kmer` (fast k-mer filter + per-pair SW) |
 | `--no-prefilter` | off | Disable the RA diagonal pre-filter; score every pair exhaustively (vectorized only) |
 
@@ -276,8 +276,8 @@ This tool uses **E-values** and **bit-scores** based on the Karlin-Altschul stat
 
 | E-value | Significance | Interpretation |
 |---------|-------------|----------------|
-| < 1e-10 | Very high | Almost certainly share an epitope |
-| 1e-10 – 1e-4 | Strong | Likely cross-reactive |
+| < 1e-10 | Very high | Very strong evidence of sequence similarity |
+| 1e-10 – 1e-4 | Strong | Strong evidence of sequence similarity |
 | 1e-4 – 0.1 | Moderate | Worth investigating |
 | 0.1 – 1.0 | Weak | Possibly coincidental |
 | > 1.0 | Not significant | Probably random |
@@ -299,7 +299,7 @@ Run `python -m xtope help-scores` for the full guide including Karlin-Altschul p
 
 The tool offers two alignment backends, selectable via `--backend`:
 
-**`vectorized`** (default) — Runs batched Smith-Waterman alignment using NumPy array operations. By default uses a reduced-alphabet diagonal pre-filter to skip pairs with no contiguous local similarity before they reach SW — biologically appropriate for antibody cross-reactivity, where epitopes are contiguous regions. Use `--no-prefilter` to disable the pre-filter and score every pair exhaustively.
+**`vectorized`** (default) — Runs batched Smith-Waterman alignment using NumPy array operations. By default a reduced-alphabet diagonal pre-filter limits the pairs that reach alignment. Use `--no-prefilter` to score every pair exhaustively.
 
 **`kmer`** — Builds a k-mer inverted index (k=6) and uses a two-pass filter (Jaccard similarity + diagonal chain detection) to eliminate most pairs before running per-pair Smith-Waterman. Fastest option for very large datasets. Use `--backend kmer` for a quick screen when full sensitivity is less important than speed.
 
@@ -307,15 +307,21 @@ The tool offers two alignment backends, selectable via `--backend`:
 
 ## Test data
 
-A set of 2,500 synthetic test sequences is included at `data/test_antigens_2500.csv`. These contain no N-terminal tag and are ready to use directly:
+The repository includes generators and tests. Keep private datasets, notes, exports and
+databases outside the checkout. To try the CLI after installing XTope, run this example
+in a fresh temporary directory. The generator creates 500 synthetic sequences.
 
 ```bash
-python -m xtope run --input data/test_antigens_2500.csv --db test.db
+cd "$(mktemp -d)"
+mkdir data
+python -m xtope.generate_test_data
+python -m xtope run --input data/test_antigens.csv --db test.db
 python -m xtope query --db test.db --id FAM00_VAR00
 python -m xtope stats --db test.db
 ```
 
-The dataset includes 10 similarity families (15 variants each), 5 short shared-epitope groups, a physicochemically convergent family, mosaic domain-shuffled sequences, and ~2,300 random background sequences across 50–150 aa.
+Use `cd -` to return to the checkout. For regular work, paths passed to `--input`,
+`--db` and `--output` can point to sibling folders such as `../data/` and `../results/`.
 
 ---
 
@@ -349,7 +355,10 @@ ruff check src/ tests/
 | `evalue` | E-value (expected number of chance hits this good) |
 | `bit_score` | Bit-score (normalised, length-independent) |
 | `raw_score` | Raw Smith-Waterman score |
-| `aligned_region_len` | Length of the locally aligned region (amino acids) |
+| `aligned_region_len` | Legacy field. The vectorized backend records the shorter input length here. |
+| `consec_match_len` | Length of the longest qualifying contiguous run in a new vectorized run, or 0 |
+| `consec_query_start`, `consec_query_end` | Zero-based inclusive positions in `query_stripped`, or −1 if unavailable |
+| `consec_target_start`, `consec_target_end` | Zero-based inclusive positions in `target_stripped`, or −1 if unavailable |
 | `query_length` | Length of query sequence (after tag removal if applicable) |
 | `target_length` | Length of target sequence (after tag removal if applicable) |
 | `query_stripped` | Query sequence used for alignment |
@@ -362,13 +371,8 @@ ruff check src/ tests/
 ```
 xtope/
 ├── README.md
-├── DEVELOPMENT.md                   # Development instructions and design decisions
 ├── pyproject.toml                   # Package config (setuptools, Python ≥3.10)
-├── requirements.txt                 # Core: numpy
-├── requirements-optional.txt        # Optional: openpyxl (Excel export)
-├── requirements-dev.txt             # Dev: pytest, pytest-cov, mypy, ruff
-├── data/
-│   └── test_antigens_2500.csv       # 2,500 synthetic test sequences (no N-tag)
+├── generate_large_benchmark.py      # Optional synthetic benchmark generator
 ├── src/
 │   └── xtope/
 │       ├── __init__.py              # Package version
@@ -391,6 +395,7 @@ xtope/
     ├── test_aligner.py
     ├── test_db_loader.py
     ├── test_store.py
+    ├── test_vectorized_sw.py
     └── test_pipeline.py
 ```
 

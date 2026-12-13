@@ -1,23 +1,43 @@
-# Data and documents
+# Local work belongs outside the checkout. Also ignore common in-tree copies.
+/data/
+/benchmarks/
+/notes/
+/results/
 *.csv
+*.tsv
 *.docx
+*.xlsx
 *.json
 *.fasta
+*.faa
+*.fa
+benchmark_homology_key.md
 
-# Claude instructions
+# Local instructions and settings
 CLAUDE.md
+.claude/
 
 # Python
 __pycache__/
 *.py[cod]
 *.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 dist/
 build/
 .eggs/
 
-# Database output
+# SQLite databases, write-ahead logs, shared memory and rollback journals
 *.db
-benchmark_homology_key.md
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*-journal
 
 # Mac system files
 .DS_Store

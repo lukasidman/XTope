@@ -128,7 +128,7 @@ def encode_database(sequences: dict[str, str]) -> EncodedDB:
 class ScoringResult:
     """Results from score_one_vs_all, including contiguous match tracking."""
     raw_scores: np.ndarray       # (N,) float32 — raw SW scores
-    max_consec: np.ndarray       # (N,) int16 — longest contiguous similar run
+    max_consec: np.ndarray       # (N,) int16 — longest qualifying run, or 0
     consec_end_qi: np.ndarray    # (N,) int32 — query end position of best run
     consec_end_tj: np.ndarray    # (N,) int32 — target end position of best run
 
@@ -190,7 +190,7 @@ def score_one_vs_all(
     n, max_len = targets_matrix.shape
     m = len(query)
 
-    if n == 0 or m == 0:
+    if n == 0 or m == 0 or max_len == 0:
         return ScoringResult(
             raw_scores=np.zeros(n, dtype=np.float32),
             max_consec=np.zeros(n, dtype=np.int16),
@@ -263,14 +263,15 @@ def score_one_vs_all(
         consec_shifted[:, 0] = 0
         consec_shifted[:, 1:] = consec[:, :-1]
 
-        # Increment where BLOSUM62 score >= threshold, reset where not
-        similar = sub >= consec_threshold
+        # Padding and alanine both encode as zero. The run counter is independent
+        # of H_curr, so it must also reset at the end of each real target.
+        similar = (sub >= consec_threshold) & targets_mask
         consec[:] = np.where(similar, consec_shifted + 1, 0)
 
         # Only do expensive position lookup when a run exceeds minimum length
         if consec.max() >= min_consec_len:
             row_max = consec.max(axis=1)
-            improved = row_max > max_consec
+            improved = (row_max >= min_consec_len) & (row_max > max_consec)
             if improved.any():
                 best_j = consec.argmax(axis=1)
                 max_consec = np.where(improved, row_max, max_consec).astype(np.int16)
